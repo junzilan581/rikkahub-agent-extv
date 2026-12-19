@@ -45,7 +45,7 @@ jobs:
         id: attempt
         shell: bash
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           START_SHA=$(git rev-parse HEAD)
           echo "start_sha=$START_SHA" >> "$GITHUB_OUTPUT"
           UP=upstream-target
@@ -148,7 +148,8 @@ jobs:
         run: |
           set -euo pipefail
           START_SHA="${{ steps.attempt.outputs.start_sha }}"
-          git checkout -B sync-report "$START_SHA"
+          git reset --hard "$START_SHA" || true
+          git checkout -f -B sync-report "$START_SHA"
           cp "$RUNNER_TEMP/report.md" sync-upstream-report.md
           if [ -f "$RUNNER_TEMP/conflicts_default.txt" ]; then
             cp "$RUNNER_TEMP/conflicts_default.txt" sync-upstream-conflicts.txt
