@@ -136,10 +136,23 @@ import kotlin.uuid.Uuid
 
 private const val TAG = "ChatService"
 private const val COMPACTION_REQUEST_TIMEOUT_MS = 3 * 60_000L
-private const val COMPACTION_TOTAL_TIMEOUT_MS = 8 * 60_000L
+/**
+ * Floor for the whole-compaction budget. The real budget is computed per run by
+ * [compactionTotalTimeoutMs]: a long conversation is split into many map requests and the old
+ * fixed 8-minute ceiling expired before the later batches even started, so compressing a long
+ * history failed with a timeout no matter how patient the user was.
+ */
+private const val COMPACTION_MIN_TOTAL_TIMEOUT_MS = 8 * 60_000L
 private const val COMPACTION_MAX_REQUEST_OUTPUT_TOKENS = 16_384
 private const val MAX_PARALLEL_COMPACTION_REQUESTS = 4
-private const val MAX_FULL_CONTEXT_MAP_GROUPS = 8
+/**
+ * How many full-fidelity map groups a compaction may use before it degrades to the bounded
+ * per-tool preview. 8 was low enough that an ordinary long agent session (many large tool
+ * results) always fell back to previews, losing the very tool output the summary needs.
+ */
+private const val MAX_FULL_CONTEXT_MAP_GROUPS = 32
+/** Safety valve against a compression model that never converges. */
+private const val MAX_COMPACTION_REDUCTION_PASSES = 24
 /**
  * Cap the automatic-compaction raw tail at half of the trigger threshold (after reserving room
  * for the summary itself). Landing right at the trigger means the very next tool result crosses
@@ -155,6 +168,20 @@ private const val MIN_AUTOMATIC_TAIL_BUDGET_TOKENS = 512
  * the user changes screens or the process is killed. Keep the durable snapshot reasonably fresh
  * without turning Room into the stream's bottleneck.
  */
+/**
+ * Budget for one whole compaction run, derived from how much source material it has to chew
+ * through. Every request gets [COMPACTION_REQUEST_TIMEOUT_MS], batches run
+ * [MAX_PARALLEL_COMPACTION_REQUESTS] at a time, and the reduce passes need room on top. The
+ * previous fixed ceiling made long conversations impossible to compress: their map phase alone
+ * outlived it.
+ */
+private fun compactionTotalTimeoutMs(sourceTokens: Int): Long {
+    val batches = (sourceTokens / 40_000).coerceIn(1, 24)
+    val passes = 4
+    return (COMPACTION_REQUEST_TIMEOUT_MS * (batches + passes))
+        .coerceAtLeast(COMPACTION_MIN_TOTAL_TIMEOUT_MS)
+}
+
 private const val STREAMING_PERSIST_INTERVAL_MS = 500L
 
 private fun Throwable.isContextLimitError(): Boolean {
@@ -2609,7 +2636,9 @@ class ChatService(
         additionalPrompt: String,
         targetTokens: Int,
         isAuto: Boolean,
-    ): ConversationCompaction = withTimeout(COMPACTION_TOTAL_TIMEOUT_MS) {
+    ): ConversationCompaction = withTimeout(
+        compactionTotalTimeoutMs(ContextBudgetPlanner.estimateInputTokens(messagesToCompress)),
+    ) {
         require(messagesToCompress.isNotEmpty()) { "No messages selected for compression" }
         require(rawTailStartIndex in 1..conversation.messageNodes.size) {
             "Invalid compaction boundary"
@@ -2790,17 +2819,23 @@ class ChatService(
                 maxInputTokens = mapInputBudgetTokens,
             )
             reductionPasses++
-            check(reductionPasses <= 12) {
+            check(reductionPasses <= MAX_COMPACTION_REDUCTION_PASSES) {
                 "Compression model did not reduce the conversation enough to merge its summaries"
             }
         }
 
+        // Compare the compacted prefix by node id only. Reading `node.currentMessage` throws when
+        // a node's selectIndex went stale while the summary was being generated (branch switched
+        // or a message removed in the same conversation), and that crash used to abort the whole
+        // compaction at the very last step - after minutes of model work had already been paid for.
+        // A stale selectIndex does not move the boundary; the node ids are what the compaction
+        // records, so they are what must still match.
         val expectedBoundary = conversation.messageNodes
             .take(rawTailStartIndex)
-            .map { node -> node.id to node.currentMessage.id }
+            .map { node -> node.id }
         val latestBoundary = getConversationFlow(conversation.id).value.messageNodes
             .take(rawTailStartIndex)
-            .map { node -> node.id to node.currentMessage.id }
+            .map { node -> node.id }
         check(expectedBoundary == latestBoundary) {
             "Conversation changed while context was being compressed"
         }
