@@ -132,6 +132,10 @@ data class MessageNode(
         messages[selectIndex]
     }
 
+    /** 同 [currentMessage]，但索引失效时回退到该节点最后一条消息，空节点返回 null。 */
+    fun currentMessageOrNull(): UIMessage? =
+        messages.getOrNull(selectIndex) ?: messages.lastOrNull()
+
     val role get() = messages.firstOrNull()?.role ?: MessageRole.USER
 
     companion object {
@@ -140,6 +144,32 @@ data class MessageNode(
             selectIndex = 0
         )
     }
+}
+
+/**
+ * 最近一次回复实际占用的上下文 token 数。
+ *
+ * 之后又插入了压缩检查点的话，记录的占用已经过时，同样返回 null。
+ */
+fun Conversation.lastContextTokens(): Int? {
+    val messages = currentMessages
+    val message = messages.lastOrNull { it.role == MessageRole.ASSISTANT } ?: return null
+    val checkpoint = messages.lastOrNull { it.isContextCheckpoint }
+    if (checkpoint != null && checkpoint.createdAt > message.createdAt) return null
+    val usage = message.usage ?: return null
+    val total = usage.promptTokens + usage.completionTokens
+    return total.takeIf { it > 0 }
+}
+
+/** 在 [afterNodeId] 节点之后插入压缩检查点；该节点已不存在时返回 null。 */
+fun Conversation.insertContextCheckpoint(afterNodeId: Uuid, summary: String): Conversation? {
+    val index = messageNodes.indexOfFirst { it.id == afterNodeId }
+    if (index == -1) return null
+    val checkpoint = UIMessage.user(summary).copy(isContextCheckpoint = true).toMessageNode()
+    return copy(
+        messageNodes = messageNodes.subList(0, index + 1) + checkpoint +
+            messageNodes.subList(index + 1, messageNodes.size),
+    )
 }
 
 fun UIMessage.toMessageNode(): MessageNode {
