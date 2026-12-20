@@ -47,9 +47,18 @@ data class Conversation(
     /**
      *  当前选中的 message
      */
+    /**
+     * 每个节点当前选中的消息。
+     *
+     * `selectIndex` 可能已经失效（切换分支、删除消息后重新加载等），直接索引会抛
+     * IndexOutOfBoundsException，而压缩、生成、统计等路径都会读这里，长对话压缩跑到一半
+     * 因为一个失效索引整次失败就是这么来的。空节点跳过，索引越界回退到该节点最后一条消息。
+     */
     val currentMessages
         get(): List<UIMessage> {
-            return messageNodes.map { node -> node.messages[node.selectIndex] }
+            return messageNodes.mapNotNull { node ->
+                node.messages.getOrNull(node.selectIndex) ?: node.messages.lastOrNull()
+            }
         }
 
     fun getMessageNodeByMessage(message: UIMessage): MessageNode? {
