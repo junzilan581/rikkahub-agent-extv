@@ -1,0 +1,113 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ master ]
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web-ui/pnpm-lock.yaml
+
+      - name: Set up bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install web-ui dependencies
+        working-directory: web-ui
+        run: |
+          bun install
+          pnpm install --frozen-lockfile
+
+      - name: Restore signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > app/agent.jks
+            printf 'storeFile=agent.jks\nstorePassword=%s\nkeyAlias=rikkahub\nkeyPassword=%s\n' \
+              "$KEYSTORE_PASSWORD" "$KEYSTORE_PASSWORD" > local.properties
+          else
+            echo "::warning::KEYSTORE_BASE64 not set, generating an ephemeral keystore"
+            keytool -genkeypair -v -keystore app/agent.jks -alias rikkahub \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass android -keypass android -dname "CN=RikkaHub Agent"
+            printf 'storeFile=agent.jks\nstorePassword=android\nkeyAlias=rikkahub\nkeyPassword=android\n' > local.properties
+          fi
+
+      - name: Gradle cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', 'gradle/libs.versions.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Grant execute permission
+        run: chmod +x gradlew
+
+      - name: Compile
+        run: ./gradlew compileDebugKotlin --stacktrace
+
+      - name: Resolve version
+        id: ver
+        run: |
+          VERSION=$(sed -n 's/^ *versionName = "\(.*\)"/\1/p' app/build.gradle.kts)
+          echo "name=${VERSION:-dev}" >> "$GITHUB_OUTPUT"
+
+      - name: Assemble
+        timeout-minutes: 30
+        run: ./gradlew assembleRelease --stacktrace --no-configuration-cache
+
+      - name: Collect APKs
+        run: |
+          mkdir -p dist
+          VERSION="${{ steps.ver.outputs.name }}"
+          # ABI splits are enabled, so the outputs are app-<abi>-release.apk plus a universal one.
+          find app/build/outputs/apk/release -name '*.apk' -print
+          for f in app/build/outputs/apk/release/*.apk; do
+            [ -e "$f" ] || continue
+            base=$(basename "$f" .apk)
+            cp "$f" "dist/rikkahub-agent-${VERSION}-${base}.apk"
+          done
+          ls -l dist
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: rikkahub-agent-apk-${{ github.sha }}
+          path: dist/*.apk
+          if-no-files-found: error
