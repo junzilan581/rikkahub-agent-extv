@@ -135,24 +135,14 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.uuid.Uuid
 
 private const val TAG = "ChatService"
-private const val COMPACTION_REQUEST_TIMEOUT_MS = 3 * 60_000L
+private const val COMPACTION_REQUEST_TIMEOUT_MS = 6 * 60_000L
 /**
- * Floor for the whole-compaction budget. The real budget is computed per run by
- * [compactionTotalTimeoutMs]: a long conversation is split into many map requests and the old
- * fixed 8-minute ceiling expired before the later batches even started, so compressing a long
- * history failed with a timeout no matter how patient the user was.
+ * Floor for the whole-compaction budget. The real budget is derived from the request timeout by
+ * [compactionTotalTimeoutMs]; the old fixed 8-minute ceiling expired before a long history's
+ * single large request could finish, which is exactly why long conversations could not be
+ * compressed at all.
  */
-private const val COMPACTION_MIN_TOTAL_TIMEOUT_MS = 8 * 60_000L
-private const val COMPACTION_MAX_REQUEST_OUTPUT_TOKENS = 16_384
-private const val MAX_PARALLEL_COMPACTION_REQUESTS = 4
-/**
- * How many full-fidelity map groups a compaction may use before it degrades to the bounded
- * per-tool preview. 8 was low enough that an ordinary long agent session (many large tool
- * results) always fell back to previews, losing the very tool output the summary needs.
- */
-private const val MAX_FULL_CONTEXT_MAP_GROUPS = 32
-/** Safety valve against a compression model that never converges. */
-private const val MAX_COMPACTION_REDUCTION_PASSES = 24
+private const val COMPACTION_MIN_TOTAL_TIMEOUT_MS = 10 * 60_000L
 /**
  * Cap the automatic-compaction raw tail at half of the trigger threshold (after reserving room
  * for the summary itself). Landing right at the trigger means the very next tool result crosses
@@ -162,26 +152,16 @@ private const val MAX_COMPACTION_REDUCTION_PASSES = 24
  */
 private const val COMPACTION_TAIL_BUDGET_PERCENT = 50
 private const val MIN_AUTOMATIC_TAIL_BUDGET_TOKENS = 512
+/** Whole-run budget: the request timeout plus headroom for the final reduce step. */
+private fun compactionTotalTimeoutMs(): Long =
+    (COMPACTION_REQUEST_TIMEOUT_MS * 2).coerceAtLeast(COMPACTION_MIN_TOTAL_TIMEOUT_MS)
+
 /**
  * Streaming chunks can arrive once per token. Persisting every chunk rewrites all message nodes
  * and can throttle the provider, while persisting only at the end loses the visible response when
  * the user changes screens or the process is killed. Keep the durable snapshot reasonably fresh
  * without turning Room into the stream's bottleneck.
  */
-/**
- * Budget for one whole compaction run, derived from how much source material it has to chew
- * through. Every request gets [COMPACTION_REQUEST_TIMEOUT_MS], batches run
- * [MAX_PARALLEL_COMPACTION_REQUESTS] at a time, and the reduce passes need room on top. The
- * previous fixed ceiling made long conversations impossible to compress: their map phase alone
- * outlived it.
- */
-private fun compactionTotalTimeoutMs(sourceTokens: Int): Long {
-    val batches = (sourceTokens / 40_000).coerceIn(1, 24)
-    val passes = 4
-    return (COMPACTION_REQUEST_TIMEOUT_MS * (batches + passes))
-        .coerceAtLeast(COMPACTION_MIN_TOTAL_TIMEOUT_MS)
-}
-
 private const val STREAMING_PERSIST_INTERVAL_MS = 500L
 
 private fun Throwable.isContextLimitError(): Boolean {
@@ -2636,9 +2616,7 @@ class ChatService(
         additionalPrompt: String,
         targetTokens: Int,
         isAuto: Boolean,
-    ): ConversationCompaction = withTimeout(
-        compactionTotalTimeoutMs(ContextBudgetPlanner.estimateInputTokens(messagesToCompress)),
-    ) {
+    ): ConversationCompaction = withTimeout(compactionTotalTimeoutMs()) {
         require(messagesToCompress.isNotEmpty()) { "No messages selected for compression" }
         require(rawTailStartIndex in 1..conversation.messageNodes.size) {
             "Invalid compaction boundary"
@@ -2659,22 +2637,6 @@ class ChatService(
         }
 
         val providerHandler = providerManager.getProviderByType(provider)
-        // In token-threshold mode the user has supplied an explicit request-size ceiling for
-        // this model family. Prefer it over missing/stale provider metadata. In percent mode we
-        // still use the model's advertised context, falling back to the planner's conservative
-        // default when a provider does not publish one.
-        val compressionContextLength = compactionContextLength(settings, model)
-        val hasExplicitCompressionContext = settings.autoCompactionThresholdMode ==
-            AutoCompactionThresholdMode.TOKENS
-        val inputBudgetTokens = ContextCompactionPlanner.inputBudgetTokens(
-            contextLength = compressionContextLength,
-            targetTokens = targetTokens,
-            allowFullContext = hasExplicitCompressionContext,
-        )
-        val mapInputBudgetTokens = ContextCompactionPlanner.mapInputBudgetTokens(
-            inputBudgetTokens = inputBudgetTokens,
-            allowLargeContext = hasExplicitCompressionContext,
-        )
         val rawContextRetentionReport = ContextCompactionPlanner.rawContextRetentionReport(
             conversation.currentMessages.drop(rawTailStartIndex)
         )
@@ -2689,147 +2651,71 @@ class ChatService(
         // consume the model's output budget, so keep the configured prose target intact.
         val modelSummaryTargetTokens = targetTokens.coerceAtLeast(1)
 
-        suspend fun compressSources(
-            sources: List<String>,
-            requestedTargetTokens: Int,
-        ): String {
-            val contentToCompress = sources.joinToString("\n\n")
-            val prompt = buildString {
-                // Put this before the editable prompt and the source material so it remains a
-                // top-level instruction even when a user wrote a minimal custom template.
-                append(ContextCompactionPlanner.requiredToolRetentionInstructions())
-                if (rawContextRetentionReport.isNotBlank()) {
-                    appendLine()
-                    appendLine()
-                    appendLine(
-                        "SCOPE NOTE: This request summarizes only a prefix of the conversation. " +
-                            "Completed tool calls remain verbatim after the generated summary. " +
-                            "Do not claim that the whole conversation has no tool calls."
-                    )
-                }
+        // Upstream RikkaHub compresses by sending the whole history to the compression model in a
+        // single request and asking for one structured summary. The fork's earlier map/reduce
+        // splitter existed to keep each request under a guessed token budget, but on a long
+        // conversation it produced so many groups that the batches alone outlived the whole-run
+        // timeout - so long histories could never be compressed. One request cannot "run out of
+        // batches"; if the model's window is genuinely too small the provider reports that
+        // directly, which is a far clearer failure than an opaque timeout.
+        //
+        // The deterministic tool ledger and the raw-retention report are still appended, so the
+        // summary keeps the fork's guarantee that completed tool calls survive compaction.
+        val contentToCompress = messagesToCompress
+            .map(ContextCompactionPlanner::sourceText)
+            .joinToString("\n\n")
+        check(contentToCompress.isNotBlank()) { "No usable messages selected for compression" }
+
+        val prompt = buildString {
+            append(ContextCompactionPlanner.requiredToolRetentionInstructions())
+            if (rawContextRetentionReport.isNotBlank()) {
                 appendLine()
                 appendLine()
-                append(
-                    settings.compressPrompt.applyPlaceholders(
-                        "content" to contentToCompress,
-                        "target_tokens" to requestedTargetTokens.toString(),
-                        "additional_context" to if (additionalPrompt.isNotBlank()) {
-                            "Additional instructions from user: $additionalPrompt"
-                        } else "",
-                        "locale" to Locale.getDefault().displayName
-                    )
+                appendLine(
+                    "SCOPE NOTE: This request summarizes only a prefix of the conversation. " +
+                        "Completed tool calls remain verbatim after the generated summary. " +
+                        "Do not claim that the whole conversation has no tool calls."
                 )
             }
-
-            val result = withTimeout(COMPACTION_REQUEST_TIMEOUT_MS) {
-                providerHandler.generateText(
-                    providerSetting = provider,
-                    messages = listOf(UIMessage.user(prompt)),
-                    params = backgroundTextGenerationParams(model).copy(
-                        maxTokens = requestedTargetTokens,
-                    ),
+            appendLine()
+            appendLine()
+            append(
+                settings.compressPrompt.applyPlaceholders(
+                    "content" to contentToCompress,
+                    "target_tokens" to modelSummaryTargetTokens.toString(),
+                    "additional_context" to if (additionalPrompt.isNotBlank()) {
+                        "Additional instructions from user: $additionalPrompt"
+                    } else "",
+                    "locale" to Locale.getDefault().displayName
                 )
-            }
-
-            return result.message.toText().trim()
-                .takeIf { it.isNotBlank() }
-                ?: throw IllegalStateException("Failed to generate compressed summary")
-        }
-
-        // Ordinary compression is a map pass over a small number of large groups. The full
-        // source is used whenever it fits within a reasonable request count. Providers that omit
-        // context metadata can otherwise turn one large tool result into dozens of tiny serial
-        // requests, so switch to the bounded per-tool preview only for that pathological plan.
-        val fullSources = messagesToCompress.map(ContextCompactionPlanner::sourceText)
-        val fullSourceGroups = ContextCompactionPlanner.partitionSources(
-            sources = fullSources,
-            maxInputTokens = mapInputBudgetTokens,
-        )
-        var sourceGroups = fullSourceGroups
-        var usingMapPreviews = false
-        if (fullSourceGroups.size > MAX_FULL_CONTEXT_MAP_GROUPS) {
-            val previewSources = messagesToCompress.map(ContextCompactionPlanner::mapSourceText)
-            val previewGroups = ContextCompactionPlanner.partitionSources(
-                sources = previewSources,
-                maxInputTokens = mapInputBudgetTokens,
             )
-            if (previewGroups.size < fullSourceGroups.size) {
-                sourceGroups = previewGroups
-                usingMapPreviews = true
-            }
         }
-        check(sourceGroups.isNotEmpty()) { "No usable messages selected for compression" }
+
         Log.i(
             TAG,
-            "Compaction plan: model=${model.modelId}, contextLimit=" +
-                "${compressionContextLength ?: "default"}, inputBudget=$mapInputBudgetTokens, " +
-                "fullGroups=${fullSourceGroups.size}, selectedGroups=${sourceGroups.size}, " +
-                "parallelism=$MAX_PARALLEL_COMPACTION_REQUESTS, mapPreviews=$usingMapPreviews",
+            "Compaction request: model=${model.modelId}, messages=${messagesToCompress.size}, " +
+                "estimatedSourceTokens=${ContextBudgetPlanner.estimateInputTokens(messagesToCompress)}, " +
+                "targetTokens=$modelSummaryTargetTokens",
         )
 
-        suspend fun compressGroups(
-            groups: List<List<String>>,
-            requestedTargetTokens: Int,
-        ): List<String> = groups
-            .chunked(MAX_PARALLEL_COMPACTION_REQUESTS)
-            .flatMap { batch ->
-                coroutineScope {
-                    batch.map { group ->
-                        async(Dispatchers.IO) {
-                            compressSources(group, requestedTargetTokens)
-                        }
-                    }.awaitAll()
-                }
-            }
-
-        var reductionPasses = 0
-        var finalSummary: String? = null
-        while (finalSummary == null) {
-            val passTargetTokens = if (sourceGroups.size == 1) {
-                modelSummaryTargetTokens.coerceAtMost(COMPACTION_MAX_REQUEST_OUTPUT_TOKENS)
-            } else {
-                ContextCompactionPlanner.mapOutputTargetTokens(
-                    finalTargetTokens = ContextCompactionPlanner.intermediateTargetTokens(
-                        finalTargetTokens = modelSummaryTargetTokens,
-                        inputBudgetTokens = mapInputBudgetTokens,
-                    ),
-                    groupCount = sourceGroups.size,
-                    maxPerRequestTokens = COMPACTION_MAX_REQUEST_OUTPUT_TOKENS,
-                )
-            }
-            Log.i(
-                TAG,
-                "Compaction pass ${reductionPasses + 1}: groups=${sourceGroups.size}, " +
-                    "targetTokens=$passTargetTokens",
+        val result = withTimeout(COMPACTION_REQUEST_TIMEOUT_MS) {
+            providerHandler.generateText(
+                providerSetting = provider,
+                messages = listOf(UIMessage.user(prompt)),
+                params = backgroundTextGenerationParams(model).copy(
+                    maxTokens = modelSummaryTargetTokens,
+                ),
             )
-            val summaries = compressGroups(sourceGroups, passTargetTokens)
-            val combinedSummary = summaries.joinToString("\n\n")
-            if (
-                summaries.size == 1 ||
-                ContextCompactionPlanner.estimateTokens(combinedSummary) <= mapInputBudgetTokens
-            ) {
-                // Preserve group order. For the common two-group case this is the final result,
-                // so no extra reduce request is needed.
-                finalSummary = combinedSummary
-                continue
-            }
-
-            sourceGroups = ContextCompactionPlanner.partitionSources(
-                sources = summaries,
-                maxInputTokens = mapInputBudgetTokens,
-            )
-            reductionPasses++
-            check(reductionPasses <= MAX_COMPACTION_REDUCTION_PASSES) {
-                "Compression model did not reduce the conversation enough to merge its summaries"
-            }
         }
+        val finalSummary = result.message.toText().trim()
+            .takeIf { it.isNotBlank() }
+            ?: throw IllegalStateException("Failed to generate compressed summary")
 
-        // Compare the compacted prefix by node id only. Reading `node.currentMessage` throws when
-        // a node's selectIndex went stale while the summary was being generated (branch switched
-        // or a message removed in the same conversation), and that crash used to abort the whole
-        // compaction at the very last step - after minutes of model work had already been paid for.
-        // A stale selectIndex does not move the boundary; the node ids are what the compaction
-        // records, so they are what must still match.
+        // Compare node ids only. Reading `node.currentMessage` throws when a node's selectIndex
+        // went stale while the summary was being generated (branch switched or message removed in
+        // the same conversation), and that crash used to abort the whole compaction at the very
+        // last step - after minutes of model work had already been paid for. A stale selectIndex
+        // does not move the boundary; the node ids are what the compaction records.
         val expectedBoundary = conversation.messageNodes
             .take(rawTailStartIndex)
             .map { node -> node.id }
