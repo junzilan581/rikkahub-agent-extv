@@ -170,10 +170,16 @@ object ContextCompactionView {
     fun compactedPrefixSignature(
         nodes: List<MessageNode>,
         compaction: ConversationCompaction,
-    ): List<Pair<Uuid, Uuid>>? {
+    ): List<Pair<Uuid, Uuid?>>? {
         val end = nodes.indexOfFirst { it.id == compaction.sourceEndNodeId }
         if (end < 0) return null
-        return nodes.take(end + 1).map { it.id to it.currentMessage.id }
+        // Same stale-selectIndex hazard as Conversation.currentMessages: a node whose
+        // selectIndex no longer resolves used to throw here, so the prefix comparison itself
+        // crashed instead of reporting "changed". Fall back to the node's last message, and to
+        // null when the node is empty, so the comparison stays total.
+        return nodes.take(end + 1).map { node ->
+            node.id to (node.messages.getOrNull(node.selectIndex) ?: node.messages.lastOrNull())?.id
+        }
     }
 
     /** True when [after] still carries the exact compacted prefix that [before] had. */
