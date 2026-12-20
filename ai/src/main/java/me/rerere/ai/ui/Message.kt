@@ -25,6 +25,8 @@ data class UIMessage(
     val modelId: Uuid? = null,
     val usage: TokenUsage? = null,
     val translation: String? = null,
+    // 压缩检查点：此消息是它之前全部历史的摘要，组装请求时从最后一个检查点开始取
+    val isContextCheckpoint: Boolean = false,
     // 请求期间生成的内部消息；该标记仅在内存中使用
     @Transient
     val isSynthetic: Boolean = false,
@@ -147,6 +149,16 @@ private const val CONTEXT_KEEP_RATIO = 0.5f
  * @param limit 触发截断的消息条数上限, 小于等于 0 表示不限制
  */
 fun List<UIMessage>.limitContext(limit: Int): List<UIMessage> {
+    // 压缩检查点之后的消息才是当前上下文；检查点本身必须保留，否则摘要会丢
+    val checkpointIndex = indexOfLast { it.isContextCheckpoint }
+    if (checkpointIndex >= 0) {
+        val head = this[checkpointIndex]
+        return listOf(head) + subList(checkpointIndex + 1, size).limitContextWithoutCheckpoint(limit)
+    }
+    return limitContextWithoutCheckpoint(limit)
+}
+
+private fun List<UIMessage>.limitContextWithoutCheckpoint(limit: Int): List<UIMessage> {
     if (limit <= 0 || this.size <= limit) return this
 
     // 截断后回落到的目标条数, 以及两次截断之间截断点前进的步幅
