@@ -19,7 +19,6 @@ import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.rikkahub.service.AgentOverlay
 import me.rerere.rikkahub.service.RikkaAccessibilityService
 import kotlinx.datetime.TimeZone
@@ -313,9 +312,9 @@ private const val TAG_GH_LOOP = "GenHandlerLoop"
  */
 private const val LOOP_GUARD_REPEAT_THRESHOLD = 3
 
-// The per-turn wall-clock budget was hardcoded here (most recently 10 min). It now lives in
-// ToolRuntimeLimits.turnBudgetMs (default 10 min), user-configurable via Settings -> Termux;
-// every read site below uses that holder directly.
+// The per-turn wall-clock budget that used to live in ToolRuntimeLimits.turnBudgetMs has been
+// removed: long agent turns were being force-ended mid-task. Max tool steps and the loop guard
+// remain as the runaway protections.
 
 /**
  * Max number of times the loop guard can trip in a single turn before we force-end the
@@ -527,7 +526,6 @@ class GenerationLoop(
             if (newParts == msg.parts) msg else msg.copy(parts = newParts)
         }
 
-        val turnStartMs = android.os.SystemClock.elapsedRealtime()
         var loopGuardTripCount = 0
 
         for (stepIndex in 0 until maxSteps) {
@@ -536,11 +534,9 @@ class GenerationLoop(
             // This is the second line of defence after maxSteps; without it a model that
             // discovers many distinct tool calls (each within the loop guard) can still
             // run for hours.
-            val elapsedMs = android.os.SystemClock.elapsedRealtime() - turnStartMs
-            if (elapsedMs > ToolRuntimeLimits.turnBudgetMs) {
-                Log.w(TAG, "generateText: wall-clock cap (${ToolRuntimeLimits.turnBudgetMs}ms) hit at step #$stepIndex; force-ending turn")
-                break
-            }
+            // Wall-clock turn budget removed: a long agent turn (multi-minute installs,
+            // builds, long tool chains) is no longer force-ended part-way through. The
+            // remaining guards are the loop guard below and the per-tool step cap.
             // Repeated loop-guard trips mean the model is flailing: it bumps into the
             // guard, picks a different tool, that one also gets guarded, and so on. After
             // N trips we just stop — the model is not going to recover, and every extra
@@ -1051,33 +1047,10 @@ class GenerationLoop(
                                     emit(GenerationChunk.Messages(messages))
                                 }
                             }
-                            // Hard-cap individual tool execution at the remaining wall-clock
-                            // budget so a single tool with its OWN long timeout (camera 5min,
-                            // ssh_exec timeout_seconds=300) can't carry the turn past the
-                            // global ${ToolRuntimeLimits.turnBudgetMs}ms cap. If the budget is
-                            // already blown when we start the tool, return a structured
-                            // wall-clock envelope instead of even attempting.
-                            val remainingMs = ToolRuntimeLimits.turnBudgetMs -
-                                (android.os.SystemClock.elapsedRealtime() - turnStartMs)
-                            val result = if (remainingMs <= 0L) {
-                                Log.w(TAG, "generateText: ${toolDef.name} skipped — wall-clock budget already exceeded")
-                                listOf(UIMessagePart.Text(json.encodeToString(buildJsonObject {
-                                    put("error", JsonPrimitive("tool_cancelled_wall_clock"))
-                                    put("detail", JsonPrimitive("turn budget exceeded before tool started"))
-                                })))
-                            } else {
-                                withTimeoutOrNull(remainingMs) { toolDef.execute(args) }
-                                    ?: run {
-                                        Log.w(TAG, "generateText: ${toolDef.name} cancelled — wall-clock budget exhausted mid-execution")
-                                        listOf(UIMessagePart.Text(json.encodeToString(buildJsonObject {
-                                            put("error", JsonPrimitive("tool_cancelled_wall_clock"))
-                                            put(
-                                                "detail",
-                                                JsonPrimitive("tool execution exceeded the ${ToolRuntimeLimits.turnBudgetMs / 1000}s turn budget")
-                                            )
-                                        })))
-                                    }
-                            }
+                            // No turn-level wall-clock cap: the tool runs with its own
+                            // timeout (each tool enforces one) and is only cancelled when the
+                            // user stops generation.
+                            val result = toolDef.execute(args)
                             // Upstream tool-output truncation: when the workspace shell is
                             // available, oversized text output is spilled to /tool_outputs/
                             // and replaced with a preview + read/grep instructions so the
